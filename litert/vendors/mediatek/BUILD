@@ -20,6 +20,11 @@ package(
     default_visibility = ["//litert:__subpackages__"],
 )
 
+cc_library(
+    name = "nps_ca_api",
+    hdrs = ["nps_ca_api.h"],
+)
+
 # Removed mediatek_options_parser
 
 litert_cc_lib_with_mtk(
