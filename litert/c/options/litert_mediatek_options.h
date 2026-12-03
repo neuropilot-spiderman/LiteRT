@@ -14,6 +14,9 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LITERT_C_OPTIONS_LITERT_MEDIATEK_OPTIONS_H_
 #define THIRD_PARTY_ODML_LITERT_LITERT_C_OPTIONS_LITERT_MEDIATEK_OPTIONS_H_
 
+#include <stdbool.h>
+#include <stdint.h>
+
 #include "litert/c/litert_common.h"
 
 #ifdef __cplusplus
@@ -207,6 +210,21 @@ LiteRtStatus LrtSetMediatekOptionsAotCompilationOptions(
 
 LiteRtStatus LrtGetMediatekOptionsAotCompilationOptions(
     const LrtMediatekOptions* options, const char** aot_compilation_options);
+
+// Select secure dispatch for a model already loaded in the TEE. Defaults to false.
+LiteRtStatus LrtSetMediatekOptionsSecureInference(LrtMediatekOptions* options,
+                                               bool secure_inference);
+
+LiteRtStatus LrtGetMediatekOptionsSecureInference(
+    const LrtMediatekOptions* options, bool* secure_inference);
+
+// App-owned context for the model loaded out of band through the NP Security CA.
+// A value <= 0 is invalid; 0 from the getter means unset.
+LiteRtStatus LrtSetMediatekOptionsSecureContextId(LrtMediatekOptions* options,
+                                               int64_t secure_context_id);
+
+LiteRtStatus LrtGetMediatekOptionsSecureContextId(
+    const LrtMediatekOptions* options, int64_t* secure_context_id);
 
 #ifdef __cplusplus
 

@@ -46,6 +46,8 @@ struct LrtMediatekOptions {
   std::optional<bool> use_get_supported_operations;
   std::string mediatek_dla_dir;
   std::string aot_compilation_options;
+  std::optional<bool> secure_inference;
+  std::optional<int64_t> secure_context_id;
 };
 
 LiteRtStatus LrtCreateMediatekOptions(LrtMediatekOptions** options) {
@@ -136,6 +138,16 @@ LiteRtStatus LrtCreateMediatekOptionsFromToml(const char* toml_payload,
           return LrtSetMediatekOptionsAotCompilationOptions(
               *options, std::string(value).c_str());
         }
+        if (key == "secure_inference") {
+          LITERT_ASSIGN_OR_RETURN(auto secure,
+                                  ::litert::internal::ParseTomlBool(value));
+          return LrtSetMediatekOptionsSecureInference(*options, secure);
+        }
+        if (key == "secure_context_id") {
+          LITERT_ASSIGN_OR_RETURN(auto context_id,
+                                  ::litert::internal::ParseTomlInt(value));
+          return LrtSetMediatekOptionsSecureContextId(*options, context_id);
+        }
 
         // Ignore unknown keys to allow for forward compatibility.
         return kLiteRtStatusOk;
@@ -208,6 +220,14 @@ LiteRtStatus LrtGetOpaqueMediatekOptionsData(const LrtMediatekOptions* options,
   if (!options->aot_compilation_options.empty()) {
     absl::StrAppend(&toml_str, "aot_compilation_options = \"",
                     options->aot_compilation_options, "\"\n");
+  }
+  if (options->secure_inference.has_value()) {
+    absl::StrAppend(&toml_str, "secure_inference = ",
+                    *options->secure_inference ? "true\n" : "false\n");
+  }
+  if (options->secure_context_id.has_value()) {
+    absl::StrAppend(&toml_str, "secure_context_id = ",
+                    *options->secure_context_id, "\n");
   }
 
   *identifier = "mediatek";
@@ -473,5 +493,42 @@ LiteRtStatus LrtGetMediatekOptionsAotCompilationOptions(
     return kLiteRtStatusErrorInvalidArgument;
   }
   *aot_compilation_options = options->aot_compilation_options.c_str();
+  return kLiteRtStatusOk;
+}
+
+// secure_inference ----------------------------------------------------------
+LiteRtStatus LrtSetMediatekOptionsSecureInference(LrtMediatekOptions* options,
+                                               bool secure_inference) {
+  if (options == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->secure_inference = secure_inference;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtGetMediatekOptionsSecureInference(
+    const LrtMediatekOptions* options, bool* secure_inference) {
+  if (options == nullptr || secure_inference == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *secure_inference = options->secure_inference.value_or(false);
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtSetMediatekOptionsSecureContextId(LrtMediatekOptions* options,
+                                               int64_t secure_context_id) {
+  if (options == nullptr || secure_context_id <= 0) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->secure_context_id = secure_context_id;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtGetMediatekOptionsSecureContextId(
+    const LrtMediatekOptions* options, int64_t* secure_context_id) {
+  if (options == nullptr || secure_context_id == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *secure_context_id = options->secure_context_id.value_or(0);
   return kLiteRtStatusOk;
 }

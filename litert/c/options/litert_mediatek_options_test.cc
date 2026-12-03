@@ -293,6 +293,51 @@ TEST(LrtMediatekOptionsTest, AotCompilationOptions) {
   LrtDestroyMediatekOptions(options);
 }
 
+TEST(LrtMediatekOptionsTest, SecureContextId) {
+  LrtMediatekOptions* options;
+  LITERT_ASSERT_OK(LrtCreateMediatekOptions(&options));
+
+  int64_t context_id = -1;
+  LITERT_ASSERT_OK(LrtGetMediatekOptionsSecureContextId(options, &context_id));
+  EXPECT_EQ(context_id, 0);
+  EXPECT_EQ(LrtSetMediatekOptionsSecureContextId(options, 0),
+            kLiteRtStatusErrorInvalidArgument);
+
+  constexpr int64_t kContextId = 1234567890123;
+  LITERT_ASSERT_OK(LrtSetMediatekOptionsSecureContextId(options, kContextId));
+  LITERT_ASSERT_OK(LrtGetMediatekOptionsSecureContextId(options, &context_id));
+  EXPECT_EQ(context_id, kContextId);
+
+  LrtMediatekOptions* parsed;
+  SerializeAndParse(options, &parsed);
+  LITERT_ASSERT_OK(LrtGetMediatekOptionsSecureContextId(parsed, &context_id));
+  EXPECT_EQ(context_id, kContextId);
+
+  LrtDestroyMediatekOptions(parsed);
+  LrtDestroyMediatekOptions(options);
+}
+
+TEST(LrtMediatekOptionsTest, SecureInference) {
+  LrtMediatekOptions* options;
+  LITERT_ASSERT_OK(LrtCreateMediatekOptions(&options));
+
+  bool secure_inference = true;
+  LITERT_ASSERT_OK(
+      LrtGetMediatekOptionsSecureInference(options, &secure_inference));
+  EXPECT_FALSE(secure_inference);
+
+  LITERT_ASSERT_OK(
+      LrtSetMediatekOptionsSecureInference(options, /*secure_inference=*/true));
+  LrtMediatekOptions* parsed;
+  SerializeAndParse(options, &parsed);
+  LITERT_ASSERT_OK(
+      LrtGetMediatekOptionsSecureInference(parsed, &secure_inference));
+  EXPECT_TRUE(secure_inference);
+
+  LrtDestroyMediatekOptions(parsed);
+  LrtDestroyMediatekOptions(options);
+}
+
 TEST(LrtMediatekOptionsTest, OptionBundleDefaults) {
   LrtMediatekOptions* options;
   LITERT_ASSERT_OK(LrtCreateMediatekOptions(&options));

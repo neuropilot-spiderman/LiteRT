@@ -238,6 +238,30 @@ class MediatekOptions : public ConcreteOptionsBase {
     return StringView(aot_compilation_options);
   }
 
+  void SetSecureInference(bool secure_inference) {
+    internal::AssertOk(LrtSetMediatekOptionsSecureInference, Get(),
+                       secure_inference);
+  }
+
+  bool GetSecureInference() const {
+    bool secure_inference;
+    internal::AssertOk(LrtGetMediatekOptionsSecureInference, Get(),
+                       &secure_inference);
+    return secure_inference;
+  }
+
+  void SetSecureContextId(int64_t secure_context_id) {
+    internal::AssertOk(LrtSetMediatekOptionsSecureContextId, Get(),
+                       secure_context_id);
+  }
+
+  int64_t GetSecureContextId() const {
+    int64_t secure_context_id;
+    internal::AssertOk(LrtGetMediatekOptionsSecureContextId, Get(),
+                       &secure_context_id);
+    return secure_context_id;
+  }
+
  private:
   std::unique_ptr<LrtMediatekOptions, void (*)(LrtMediatekOptions*)> options_;
 };
