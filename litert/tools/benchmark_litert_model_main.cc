@@ -50,7 +50,9 @@ int Main(int argc, char** argv) {
           (eq_pos == absl::string_view::npos) ? arg : arg.substr(0, eq_pos);
       if (
           absl::StartsWith(flag_name, "qualcomm_") ||
-          absl::StartsWith(flag_name, "mediatek_") ||
+          (absl::StartsWith(flag_name, "mediatek_") &&
+           flag_name != "mediatek_secure_inference" &&
+           flag_name != "mediatek_secure_context_id") ||
           absl::StartsWith(flag_name, "google_tensor_") ||
           absl::StartsWith(flag_name, "intel_openvino_") ||
           absl::StartsWith(flag_name, "samsung_")) {

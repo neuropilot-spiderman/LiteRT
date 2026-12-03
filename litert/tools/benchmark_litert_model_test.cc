@@ -130,6 +130,205 @@ TEST_F(BenchmarkLiteRtModelTest, CpuOnlyInitDoesNotProbeGpuAccelerator) {
       << logs;
 }
 
+TEST_F(BenchmarkLiteRtModelTest, InvalidSecureContextIdReturnsError) {
+  BenchmarkParams params = BenchmarkLiteRtModel::DefaultParams();
+  params.Set<bool>("use_npu", true);
+  params.Set<bool>("mediatek_secure_inference", true);
+  params.Set<std::string>("mediatek_secure_context_id", "0");
+
+  BenchmarkLiteRtModel benchmark = BenchmarkLiteRtModel(std::move(params));
+
+  EXPECT_EQ(benchmark.Init(), kTfLiteError);
+}
+
+TEST_F(BenchmarkLiteRtModelTest, SecureRepeatedInitPreservesInference) {
+  const char* graph = std::getenv("NPS_BENCH_INIT_TEST_GRAPH");
+  if (graph == nullptr) {
+    GTEST_SKIP() << "Requires secure model/input/golden and device dispatch.";
+  }
+  BenchmarkParams params = BenchmarkLiteRtModel::DefaultParams();
+  params.Set<std::string>("graph", graph);
+  const char* dispatch_dir = std::getenv("NPS_BENCH_INIT_TEST_DISPATCH_DIR");
+  if (dispatch_dir == nullptr) {
+    GTEST_SKIP() << "Requires NPS_BENCH_INIT_TEST_DISPATCH_DIR.";
+  }
+  params.Set<std::string>("dispatch_library_path", dispatch_dir);
+  params.Set<bool>("use_npu", true);
+  params.Set<bool>("mediatek_secure_inference", true);
+  BenchmarkLiteRtModel benchmark(std::move(params));
+
+  ASSERT_EQ(benchmark.Init(), kTfLiteOk);
+  ASSERT_EQ(benchmark.PrepareInputData(), kTfLiteOk);
+  ASSERT_EQ(benchmark.RunImpl(), kTfLiteOk);
+  // A new request must not replace the already working model or buffers.
+  benchmark.mutable_params()->Set<std::string>("mediatek_secure_context_id", "");
+  EXPECT_EQ(benchmark.Init(), kTfLiteError);
+  EXPECT_EQ(benchmark.RunImpl(), kTfLiteOk);
+}
+
+TEST_F(BenchmarkLiteRtModelTest, SecureModelLoadFailureCanRetry) {
+  const char* graph = std::getenv("NPS_BENCH_INIT_TEST_GRAPH");
+  if (graph == nullptr) {
+    GTEST_SKIP() << "Requires secure model/input/golden and device dispatch.";
+  }
+  BenchmarkParams params = BenchmarkLiteRtModel::DefaultParams();
+  params.Set<std::string>("graph", std::string(graph) + ".missing");
+  const char* dispatch_dir = std::getenv("NPS_BENCH_INIT_TEST_DISPATCH_DIR");
+  if (dispatch_dir == nullptr) {
+    GTEST_SKIP() << "Requires NPS_BENCH_INIT_TEST_DISPATCH_DIR.";
+  }
+  params.Set<std::string>("dispatch_library_path", dispatch_dir);
+  params.Set<bool>("use_npu", true);
+  params.Set<bool>("mediatek_secure_inference", true);
+  BenchmarkLiteRtModel benchmark(std::move(params));
+
+  ASSERT_EQ(benchmark.Init(), kTfLiteError);
+  benchmark.mutable_params()->Set<std::string>("graph", graph);
+  ASSERT_EQ(benchmark.Init(), kTfLiteOk);
+  ASSERT_EQ(benchmark.PrepareInputData(), kTfLiteOk);
+  EXPECT_EQ(benchmark.RunImpl(), kTfLiteOk);
+}
+
+TEST_F(BenchmarkLiteRtModelTest, NormalNpuSecureNormalNpuSameProcess) {
+  const char* graph_env = std::getenv("NPS_BENCH_INIT_TEST_GRAPH");
+  const char* dispatch_env = std::getenv("NPS_BENCH_INIT_TEST_DISPATCH_DIR");
+  if (graph_env == nullptr || dispatch_env == nullptr) {
+    GTEST_SKIP() << "Requires routing model and matching NPU dispatch.";
+  }
+  const std::string graph(graph_env);
+  const std::string dispatch_dir(dispatch_env);
+  ASSERT_NE(std::getenv("NPS_BENCH_INPUT"), nullptr);
+  ASSERT_NE(std::getenv("NPS_BENCH_ENCRYPTED_MODEL"), nullptr);
+  ASSERT_NE(std::getenv("NPS_BENCH_OUTPUT_GOLDEN"), nullptr);
+  ASSERT_EQ(std::getenv("NPS_CA_CONTEXT_ID"), nullptr);
+
+  struct SavedEnvironment {
+    explicit SavedEnvironment(const char* key) : name(key) {
+      const char* current = std::getenv(name);
+      present = current != nullptr;
+      if (present) value = current;
+    }
+    ~SavedEnvironment() {
+      const int status = present ? setenv(name, value.c_str(), 1) : unsetenv(name);
+      EXPECT_EQ(status, 0) << name;
+    }
+    const char* name;
+    std::string value;
+    bool present;
+  };
+  SavedEnvironment secure_override("LITERT_MTK_SECURE");
+  SavedEnvironment input_changes("NPS_BENCH_VERIFY_INPUT_CHANGES");
+  ASSERT_EQ(unsetenv("LITERT_MTK_SECURE"), 0);
+  ASSERT_EQ(unsetenv("NPS_BENCH_VERIFY_INPUT_CHANGES"), 0);
+
+  for (int phase = 0; phase < 3; ++phase) {
+    const bool secure = phase == 1;
+    SCOPED_TRACE(phase);
+    SavedEnvironment encrypted_model("NPS_BENCH_ENCRYPTED_MODEL");
+    SavedEnvironment golden("NPS_BENCH_OUTPUT_GOLDEN");
+    if (!secure) {
+      ASSERT_EQ(unsetenv("NPS_BENCH_ENCRYPTED_MODEL"), 0);
+      ASSERT_EQ(unsetenv("NPS_BENCH_OUTPUT_GOLDEN"), 0);
+    }
+    auto params = BenchmarkLiteRtModel::DefaultParams();
+    params.Set<std::string>("graph", graph);
+    params.Set<std::string>("dispatch_library_path", dispatch_dir);
+    params.Set<bool>("use_npu", true);
+    params.Set<bool>("use_cpu", false);
+    params.Set<bool>("use_gpu", false);
+    params.Set<bool>("require_full_delegation", true);
+    params.Set<bool>("mediatek_secure_inference", secure);
+    BenchmarkLiteRtModel benchmark(std::move(params));
+    ASSERT_EQ(benchmark.Init(), kTfLiteOk);
+    ASSERT_EQ(benchmark.NpuDelegatedNodeCount(), 1);
+    ASSERT_EQ(benchmark.NpuPartitionCount(), 1);
+    auto& inputs = GetInputBuffers(benchmark);
+    ASSERT_EQ(inputs.size(), 1u);
+    const auto type = inputs.front().BufferType();
+    ASSERT_TRUE(type.HasValue());
+    const int input_type = static_cast<int>(*type);
+    if (secure) {
+      ASSERT_EQ(input_type,
+                static_cast<int>(kLiteRtTensorBufferTypeUserCustomBuffer) + 1);
+    } else {
+      ASSERT_TRUE(input_type == kLiteRtTensorBufferTypeAhwb ||
+                  input_type == kLiteRtTensorBufferTypeDmaBuf);
+    }
+    ASSERT_EQ(benchmark.PrepareInputData(), kTfLiteOk);
+    ASSERT_EQ(benchmark.RunImpl(), kTfLiteOk);
+  }
+}
+
+TEST_F(BenchmarkLiteRtModelTest, SecureBufferSetupFailureRejectsRetry) {
+  const char* graph = std::getenv("NPS_BENCH_INIT_TEST_GRAPH");
+  if (graph == nullptr) {
+    GTEST_SKIP() << "Requires secure model/input/golden and device dispatch.";
+  }
+  BenchmarkParams params = BenchmarkLiteRtModel::DefaultParams();
+  params.Set<std::string>("graph", graph);
+  params.Set<std::string>("signature_to_run_for", "missing_secure_signature");
+  const char* dispatch_dir = std::getenv("NPS_BENCH_INIT_TEST_DISPATCH_DIR");
+  if (dispatch_dir == nullptr) {
+    GTEST_SKIP() << "Requires NPS_BENCH_INIT_TEST_DISPATCH_DIR.";
+  }
+  params.Set<std::string>("dispatch_library_path", dispatch_dir);
+  params.Set<bool>("use_npu", true);
+  params.Set<bool>("mediatek_secure_inference", true);
+  BenchmarkLiteRtModel benchmark(std::move(params));
+
+  ASSERT_EQ(benchmark.Init(), kTfLiteError);
+  benchmark.mutable_params()->Set<std::string>("signature_to_run_for", "");
+  EXPECT_EQ(benchmark.Init(), kTfLiteError);
+  EXPECT_EQ(benchmark.RunImpl(), kTfLiteError);
+}
+
+TEST_F(BenchmarkLiteRtModelTest, NormalInferenceSurvivesRejectedSecureInit) {
+  BenchmarkParams params = BenchmarkLiteRtModel::DefaultParams();
+  params.Set<std::string>("graph", kModelPath);
+  params.Set<std::string>("signature_to_run_for", kSignatureToRunFor);
+  params.Set<bool>("use_cpu", true);
+  params.Set<bool>("use_gpu", false);
+  params.Set<bool>("use_npu", false);
+  params.Set<bool>("require_full_delegation", false);
+  BenchmarkLiteRtModel benchmark(std::move(params));
+
+  ASSERT_EQ(benchmark.Init(), kTfLiteOk);
+  ASSERT_EQ(benchmark.PrepareInputData(), kTfLiteOk);
+  ASSERT_EQ(benchmark.RunImpl(), kTfLiteOk);
+  benchmark.mutable_params()->Set<bool>("mediatek_secure_inference", true);
+  EXPECT_EQ(benchmark.Init(), kTfLiteError);
+  EXPECT_EQ(benchmark.RunImpl(), kTfLiteOk);
+}
+
+TEST_F(BenchmarkLiteRtModelTest, FailedEnvironmentSecureInitCanRetryNormal) {
+  ASSERT_EQ(std::getenv("LITERT_MTK_SECURE"), nullptr);
+  BenchmarkParams params = BenchmarkLiteRtModel::DefaultParams();
+  params.Set<std::string>("graph", kModelPath);
+  params.Set<std::string>("signature_to_run_for", kSignatureToRunFor);
+  params.Set<bool>("use_cpu", true);
+  params.Set<bool>("use_gpu", false);
+  params.Set<bool>("use_npu", false);
+  params.Set<bool>("require_full_delegation", false);
+  BenchmarkLiteRtModel benchmark(std::move(params));
+
+  ASSERT_EQ(setenv("LITERT_MTK_SECURE", "1", 1), 0);
+  const auto failed_init = benchmark.Init();
+  ASSERT_EQ(unsetenv("LITERT_MTK_SECURE"), 0);
+  ASSERT_EQ(failed_init, kTfLiteError);
+  ASSERT_EQ(benchmark.Init(), kTfLiteOk);
+  ASSERT_EQ(benchmark.PrepareInputData(), kTfLiteOk);
+  EXPECT_EQ(benchmark.RunImpl(), kTfLiteOk);
+}
+
+TEST_F(BenchmarkLiteRtModelTest, ContextIdRequiresSecureInference) {
+  BenchmarkParams params = BenchmarkLiteRtModel::DefaultParams();
+  params.Set<std::string>("mediatek_secure_context_id", "42");
+
+  BenchmarkLiteRtModel benchmark = BenchmarkLiteRtModel(std::move(params));
+
+  EXPECT_EQ(benchmark.Init(), kTfLiteError);
+}
+
 TEST_F(BenchmarkLiteRtModelTest, BenchmarkWithXnnpackWeightCacheFilePath) {
   BenchmarkParams params = BenchmarkLiteRtModel::DefaultParams();
   params.Set<std::string>("graph", kModelPath);

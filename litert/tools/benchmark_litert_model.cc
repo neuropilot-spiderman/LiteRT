@@ -16,11 +16,13 @@ limitations under the License.
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/strings/numbers.h"  // from @com_google_absl
 #include "absl/strings/str_split.h"  // from @com_google_absl
@@ -48,6 +50,7 @@ limitations under the License.
 #include "litert/core/util/perfetto_profiling.h"
 #include "litert/runtime/compiled_model.h"
 #include "litert/tools/flags/options_parser_registry.h"
+#include "litert/tools/nps_secure_benchmark_support.h"
 #include "tflite/c/c_api_types.h"
 #include "tflite/c/common.h"
 #include "tflite/interpreter.h"
@@ -78,7 +81,7 @@ HwAcceleratorSet GetRequestedHardwareAccelerators(
 }  // namespace
 
 Options BenchmarkLiteRtModel::CreateCompiledModelOptions(
-    const BenchmarkParams& params) {
+    const BenchmarkParams& params, int64_t secure_context_id) {
   auto use_gpu = params.Get<bool>("use_gpu");
   auto use_npu = params.Get<bool>("use_npu");
   auto use_cpu = params.Get<bool>("use_cpu");
@@ -109,6 +112,8 @@ Options BenchmarkLiteRtModel::CreateCompiledModelOptions(
       params.Get<std::string>("xnnpack_weight_cache_file_path");
   auto mediatek_nerun_pilot_version =
       params.Get<std::string>("mediatek_nerun_pilot_version");
+  auto mediatek_secure_inference =
+      params.Get<bool>("mediatek_secure_inference");
   LITERT_ASSIGN_OR_ABORT(Options compilation_options,
                          litert::Options::Create());
 
@@ -147,6 +152,11 @@ Options BenchmarkLiteRtModel::CreateCompiledModelOptions(
     mtk_opts.SetPerformanceMode(
         litert::mediatek::MediatekOptions::PerformanceMode::kTurboBoost);
     mtk_opts.SetEnableL1CacheOptimizations(true);
+    // Selects the secure dispatch path for this run.
+    mtk_opts.SetSecureInference(mediatek_secure_inference);
+    if (secure_context_id > 0) {
+      mtk_opts.SetSecureContextId(secure_context_id);
+    }
 
     // Google Tensor options
     LITERT_ASSIGN_OR_ABORT(
@@ -364,7 +374,95 @@ TfLiteStatus PopulateInputValueRanges(
   return kTfLiteOk;
 }
 
+BenchmarkLiteRtModel::BenchmarkLiteRtModel(BenchmarkParams params)
+    : BenchmarkModel(std::move(params)),
+      nps_secure_support_(std::make_unique<NpsSecureBenchmarkSupport>()) {}
+
+BenchmarkLiteRtModel::~BenchmarkLiteRtModel() = default;
+
 TfLiteStatus BenchmarkLiteRtModel::Init() {
+  const char* secure_env = std::getenv("LITERT_MTK_SECURE");
+  const bool secure_requested =
+      params_.Get<bool>("mediatek_secure_inference") ||
+      (secure_env != nullptr && std::strcmp(secure_env, "1") == 0);
+  if (nps_init_locked_) {
+    LITERT_LOG(LITERT_ERROR, "Secure benchmark initialization cannot be repeated");
+    return kTfLiteError;
+  }
+  if (secure_requested && compilation_started_) {
+    LITERT_LOG(LITERT_ERROR, "Secure inference requires a fresh benchmark instance");
+    return kTfLiteError;
+  }
+  nps_output_actual_.clear();
+  nps_input_change_run_ = 0;
+  nps_changed_input_.clear();
+  nps_changed_output_.clear();
+  const char* verify_input_changes = std::getenv("NPS_BENCH_VERIFY_INPUT_CHANGES");
+  nps_verify_input_changes_ =
+      verify_input_changes != nullptr && std::strcmp(verify_input_changes, "1") == 0;
+
+  const bool secure_option = params_.Get<bool>("mediatek_secure_inference");
+  params_.Set<bool>("mediatek_secure_inference", secure_requested);
+  absl::Cleanup cleanup_before_compile = [this, secure_requested, secure_option] {
+    if (secure_requested) {
+      model_.reset();
+      environment_.reset();
+      nps_secure_support_->Reset();
+      params_.Set<bool>("mediatek_secure_inference", secure_option);
+    }
+  };
+  if (secure_requested && !params_.Get<bool>("use_npu")) {
+    LITERT_LOG(LITERT_ERROR, "Secure inference requires --use_npu=true");
+    return kTfLiteError;
+  }
+
+  const std::string requested_context_id =
+      params_.Get<std::string>("mediatek_secure_context_id");
+  int64_t secure_context_id = 0;
+  if (!requested_context_id.empty()) {
+    if (!secure_requested) {
+      LITERT_LOG(LITERT_ERROR,
+                 "--mediatek_secure_context_id requires secure inference");
+      return kTfLiteError;
+    }
+    if (!absl::SimpleAtoi(requested_context_id, &secure_context_id) ||
+        secure_context_id <= 0) {
+      LITERT_LOG(LITERT_ERROR, "Invalid --mediatek_secure_context_id: %s",
+                 requested_context_id.c_str());
+      return kTfLiteError;
+    }
+  }
+  if (!requested_context_id.empty() &&
+      std::getenv("NPS_BENCH_ENCRYPTED_MODEL") != nullptr) {
+    LITERT_LOG(LITERT_ERROR,
+               "Specify either --mediatek_secure_context_id or "
+               "NPS_BENCH_ENCRYPTED_MODEL, not both");
+    return kTfLiteError;
+  }
+
+  std::string nps_setup_error;
+  if (!nps_secure_support_->Initialize(secure_requested, &nps_setup_error)) {
+    LITERT_LOG(LITERT_ERROR, "NPS secure benchmark setup failed: %s",
+               nps_setup_error.c_str());
+    return kTfLiteError;
+  }
+  if (nps_verify_input_changes_) {
+    if (!secure_requested || nps_secure_support_->input_data().empty() ||
+        nps_secure_support_->output_golden().empty()) {
+      LITERT_LOG(LITERT_ERROR, "Input-change verification requires secure input and golden fixtures");
+      return kTfLiteError;
+    }
+    nps_changed_input_ = nps_secure_support_->input_data();
+    for (auto& byte : nps_changed_input_) {
+      byte ^= 0xff;
+    }
+  }
+  if (nps_secure_support_->context_id() > 0) {
+    secure_context_id = nps_secure_support_->context_id();
+    LITERT_LOG(LITERT_INFO, "NPS_LITERT_CONTEXT_ID=%lld",
+               static_cast<long long>(secure_context_id));
+  }
+
   auto value_ranges_string =
       params_.Get<std::string>("input_layer_value_range");
   if (!value_ranges_string.empty()) {
@@ -383,7 +481,11 @@ TfLiteStatus BenchmarkLiteRtModel::Init() {
 
   TF_LITE_ENSURE_STATUS(LoadModel());
 
-  auto compilation_options = CreateCompiledModelOptions(params_);
+  auto compilation_options =
+      CreateCompiledModelOptions(params_, secure_context_id);
+  nps_init_locked_ = secure_requested;
+  compilation_started_ = true;
+  std::move(cleanup_before_compile).Cancel();
   LITERT_ASSIGN_OR_RETURN(auto compiled_model_result,
                           litert::CompiledModelNext::Create(
                               *environment_, *model_, compilation_options),
@@ -438,11 +540,102 @@ TfLiteStatus BenchmarkLiteRtModel::Init() {
       AsTfLiteStatus(_ << "Failed to create output buffer."));
   output_buffers_ = std::make_unique<std::vector<litert::TensorBuffer>>(
       std::move(output_buffers_result));
+  const auto& output_golden = nps_secure_support_->output_golden();
+  if (!output_golden.empty()) {
+    if (output_buffers_->size() != 1) {
+      LITERT_LOG(LITERT_ERROR, "Expected one LiteRT output tensor");
+      return kTfLiteError;
+    }
+    auto output_size = output_buffers_->front().PackedSize();
+    if (!output_size.HasValue() || *output_size != output_golden.size()) {
+      LITERT_LOG(LITERT_ERROR, "LiteRT output tensor size mismatch");
+      return kTfLiteError;
+    }
+    nps_output_actual_.resize(output_golden.size());
+  }
 
+  nps_initialized_ = secure_requested;
+  return kTfLiteOk;
+}
+
+TfLiteStatus BenchmarkLiteRtModel::RunImpl() {
+  if (nps_init_locked_ && !nps_initialized_) {
+    LITERT_LOG(LITERT_ERROR, "Secure benchmark initialization did not complete");
+    return kTfLiteError;
+  }
+  if (!compiled_model_) {
+    LITERT_LOG(LITERT_ERROR, "Compiled model not initialized");
+    return kTfLiteError;
+  }
+  const auto signature = params_.Get<std::string>("signature_to_run_for");
+  const bool changed_input = nps_input_change_run_ % 3 == 1;
+  if (nps_verify_input_changes_) {
+    if (input_buffers_ == nullptr || input_buffers_->size() != 1) {
+      return kTfLiteError;
+    }
+    const auto& input = changed_input ? nps_changed_input_
+                                     : nps_secure_support_->input_data();
+    if (auto result = input_buffers_->front().Write<uint8_t>(absl::MakeSpan(input));
+        !result) {
+      LITERT_LOG(LITERT_ERROR, "Input-change tensor write failed: %s",
+                 result.Error().Message().c_str());
+      return kTfLiteError;
+    }
+  }
+  if (auto result =
+          compiled_model_->Run(signature, *input_buffers_, *output_buffers_);
+      !result) {
+    LITERT_LOG(LITERT_ERROR, "Run failed: %s",
+               result.Error().Message().c_str());
+    return kTfLiteError;
+  }
+  const auto& output_golden = nps_secure_support_->output_golden();
+  if (output_golden.empty()) {
+    return kTfLiteOk;
+  }
+  if (output_buffers_ == nullptr || output_buffers_->size() != 1 ||
+      nps_output_actual_.size() != output_golden.size()) {
+    LITERT_LOG(LITERT_ERROR, "NPS output buffer contract changed");
+    return kTfLiteError;
+  }
+  if (auto result = output_buffers_->front().Read<uint8_t>(
+          absl::MakeSpan(nps_output_actual_));
+      !result) {
+    LITERT_LOG(LITERT_ERROR, "LiteRT output tensor read failed: %s",
+               result.Error().Message().c_str());
+    return kTfLiteError;
+  }
+  if (nps_verify_input_changes_ && changed_input) {
+    if (nps_output_actual_ == output_golden ||
+        (!nps_changed_output_.empty() &&
+         nps_output_actual_ != nps_changed_output_)) {
+      LITERT_LOG(LITERT_ERROR, "Changed input output must differ from A and remain repeatable");
+      return kTfLiteError;
+    }
+    if (nps_changed_output_.empty()) {
+      nps_changed_output_ = nps_output_actual_;
+    }
+  } else if (nps_output_actual_ != output_golden) {
+    LITERT_LOG(LITERT_ERROR, "LiteRT output tensor did not match golden");
+    return kTfLiteError;
+  }
+  if (nps_verify_input_changes_) {
+    ++nps_input_change_run_;
+    LITERT_LOG(LITERT_INFO,
+               "NPS_LITERT_INPUT_CHANGE_CHECK=true run=%zu input=%s",
+               nps_input_change_run_, changed_input ? "B" : "A");
+  } else {
+    LITERT_LOG(LITERT_INFO, "NPS_LITERT_OUTPUT_MATCH=true");
+  }
   return kTfLiteOk;
 }
 
 TfLiteStatus BenchmarkLiteRtModel::PrepareInputData() {
+  if (nps_init_locked_ && !nps_initialized_) {
+    LITERT_LOG(LITERT_ERROR, "Secure benchmark initialization did not complete");
+    return kTfLiteError;
+  }
+  const auto& input_data = nps_secure_support_->input_data();
   auto signature = params_.Get<std::string>("signature_to_run_for");
   LITERT_ASSIGN_OR_RETURN(auto input_names,
                           compiled_model_->GetSignatureInputNames(signature),
@@ -452,6 +645,11 @@ TfLiteStatus BenchmarkLiteRtModel::PrepareInputData() {
     LITERT_LOG(LITERT_ERROR,
                "Input names count %zu does not match input buffers count %zu",
                input_names.size(), input_buffers_->size());
+    return kTfLiteError;
+  }
+  if (!input_data.empty() && input_buffers_->size() != 1) {
+    LITERT_LOG(LITERT_ERROR,
+               "NPS_BENCH_INPUT supports exactly one input tensor");
     return kTfLiteError;
   }
 
@@ -466,13 +664,32 @@ TfLiteStatus BenchmarkLiteRtModel::PrepareInputData() {
       high = it->second.high;
     }
 
-    auto t_data = CreateRandomTensorData(buffer, name, low, high);
-    auto res = buffer.Write<char>(absl::MakeSpan(
-        reinterpret_cast<char*>(t_data.data.get()), t_data.bytes));
-    if (!res.HasValue()) {
-      LITERT_LOG(LITERT_ERROR, "PrepareInputData '%s' failed: %s", name.c_str(),
-                 res.Error().Message().c_str());
-      return kTfLiteError;
+    if (index == 0 && !input_data.empty()) {
+      const auto packed_size = buffer.PackedSize();
+      if (!packed_size.HasValue() || *packed_size != input_data.size()) {
+        LITERT_LOG(LITERT_ERROR,
+                   "NPS benchmark input size does not match tensor '%s'",
+                   name.c_str());
+        return kTfLiteError;
+      }
+      if (auto result = buffer.Write<uint8_t>(absl::MakeSpan(input_data));
+          !result) {
+        LITERT_LOG(LITERT_ERROR, "PrepareInputData '%s' failed: %s",
+                   name.c_str(), result.Error().Message().c_str());
+        return kTfLiteError;
+      }
+      LITERT_LOG(LITERT_INFO,
+                 "[NPS-SECURE] benchmark input[0] fixture loaded (%zu B)",
+                 input_data.size());
+    } else {
+      auto t_data = CreateRandomTensorData(buffer, name, low, high);
+      if (auto result = buffer.Write<char>(absl::MakeSpan(
+              reinterpret_cast<char*>(t_data.data.get()), t_data.bytes));
+          !result) {
+        LITERT_LOG(LITERT_ERROR, "PrepareInputData '%s' failed: %s",
+                   name.c_str(), result.Error().Message().c_str());
+        return kTfLiteError;
+      }
     }
 
     ++index;

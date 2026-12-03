@@ -534,8 +534,14 @@ cc_library(
 
 cc_library(
     name = "benchmark_litert_model",
-    srcs = ["benchmark_litert_model.cc"],
-    hdrs = ["benchmark_litert_model.h"],
+    srcs = [
+        "benchmark_litert_model.cc",
+        "nps_secure_benchmark_support.cc",
+    ],
+    hdrs = [
+        "benchmark_litert_model.h",
+        "nps_secure_benchmark_support.h",
+    ],
     deps = [
         "//litert/c:litert_common",
         "//litert/c/internal:litert_logging",
@@ -570,6 +576,7 @@ cc_library(
         "//litert/tools/flags/vendors:mediatek_flags",
         "//litert/tools/flags/vendors:qualcomm_flags",
         "//litert/tools/flags/vendors:samsung_flags",
+        "//litert/vendors/mediatek:nps_ca_api",
         "//tflite:framework_stable",
         "//tflite/c:c_api_types",
         "//tflite/c:common",
@@ -580,6 +587,7 @@ cc_library(
         "//tflite/tools/benchmark:benchmark_model_lib",
         "//tflite/tools/benchmark:benchmark_params",
         "//tflite/tools/benchmark/proto:benchmark_result_cc",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",

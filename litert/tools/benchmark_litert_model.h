@@ -230,13 +230,18 @@ using ::tflite::benchmark::BenchmarkParam;
 using ::tflite::benchmark::BenchmarkParams;
 using ::tflite::utils::InputTensorData;
 
+class NpsSecureBenchmarkSupport;
+
 class BenchmarkLiteRtModel : public BenchmarkModel {
+ private:
+  std::unique_ptr<NpsSecureBenchmarkSupport> nps_secure_support_;
+  bool nps_initialized_ = false;
+  bool nps_init_locked_ = false;
+  bool compilation_started_ = false;
+
  public:
-  explicit BenchmarkLiteRtModel(BenchmarkParams params = DefaultParams())
-      : BenchmarkModel(std::move(params)) {
-    model_runtime_info_listener_ = nullptr;
-  }
-  ~BenchmarkLiteRtModel() override = default;
+  explicit BenchmarkLiteRtModel(BenchmarkParams params = DefaultParams());
+  ~BenchmarkLiteRtModel() override;
   static BenchmarkParams DefaultParams() {
     BenchmarkParams default_params = BenchmarkModel::DefaultParams();
     default_params.AddParam("graph", BenchmarkParam::Create<std::string>(""));
@@ -291,6 +296,10 @@ class BenchmarkLiteRtModel : public BenchmarkModel {
                             BenchmarkParam::Create<std::string>(""));
     default_params.AddParam("mediatek_nerun_pilot_version",
                             BenchmarkParam::Create<std::string>("version8"));
+    default_params.AddParam("mediatek_secure_inference",
+                            BenchmarkParam::Create<bool>(false));
+    default_params.AddParam("mediatek_secure_context_id",
+                            BenchmarkParam::Create<std::string>(""));
     default_params.AddParam("input_layer_value_range",
                             BenchmarkParam::Create<std::string>(""));
     return default_params;
@@ -337,20 +346,7 @@ class BenchmarkLiteRtModel : public BenchmarkModel {
   int CpuDelegatedNodeCount() const;
   int CpuPartitionCount() const;
 
-  TfLiteStatus RunImpl() override {
-    if (!compiled_model_) {
-      LITERT_LOG(LITERT_ERROR, "Compiled model not initialized");
-      return kTfLiteError;
-    }
-    auto signature = params_.Get<std::string>("signature_to_run_for");
-    if (auto res = compiled_model_->Run(signature, *input_buffers_,
-                                        *output_buffers_)) {
-      return kTfLiteOk;
-    } else {
-      LITERT_LOG(LITERT_ERROR, "Run failed: %s", res.Error().Message().c_str());
-      return kTfLiteError;
-    }
-  }
+  TfLiteStatus RunImpl() override;
 
   uint64_t ComputeInputBytes() override {
     uint64_t total_bytes = 0;
@@ -454,6 +450,13 @@ class BenchmarkLiteRtModel : public BenchmarkModel {
     flags.push_back(tflite::benchmark::CreateFlag<std::string>(
         "mediatek_nerun_pilot_version", &params_,
         "Which version of the MediaTek NPU SDK to use."));
+    flags.push_back(tflite::benchmark::CreateFlag<bool>(
+        "mediatek_secure_inference", &params_,
+        "Secure inference: route through the NP-Security path "
+        "(sets the MediaTek secure_inference option)."));
+    flags.push_back(tflite::benchmark::CreateFlag<std::string>(
+        "mediatek_secure_context_id", &params_,
+        "App-provisioned NP Security context_id used by secure dispatch."));
     flags.push_back(tflite::benchmark::CreateFlag<std::string>(
         "input_layer_value_range", &params_,
         "A map-like string representing value range for *integer* and *float* "
@@ -512,12 +515,18 @@ class BenchmarkLiteRtModel : public BenchmarkModel {
   std::unique_ptr<Model> model_;
 
  private:
-  static Options CreateCompiledModelOptions(const BenchmarkParams& params);
+  static Options CreateCompiledModelOptions(const BenchmarkParams& params,
+                                            int64_t secure_context_id = 0);
 
   std::unique_ptr<litert::Environment> environment_;
   std::unique_ptr<litert::CompiledModelNext> compiled_model_;
   std::unique_ptr<std::vector<litert::TensorBuffer>> input_buffers_;
   std::unique_ptr<std::vector<litert::TensorBuffer>> output_buffers_;
+  std::vector<uint8_t> nps_output_actual_;
+  bool nps_verify_input_changes_ = false;
+  size_t nps_input_change_run_ = 0;
+  std::vector<uint8_t> nps_changed_input_;
+  std::vector<uint8_t> nps_changed_output_;
   litert::Profiler profiler_;
   std::unique_ptr<BenchmarkLoggingListener> log_output_;
   std::unique_ptr<ModelRuntimeInfoListener> model_runtime_info_listener_;
